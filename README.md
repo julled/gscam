@@ -62,6 +62,13 @@ Note that GStreamer is licensed under the LGPL, and GStreamer plugins have their
 * `use_gst_timestamps`: Use the GStreamer buffer timestamps for the image message header timestamps (setting this to `false` results in header timestamps being the time that the image buffer transfer is completed)
 * `image_encoding`: image encoding ("rgb8", "mono8", "yuv422", "jpeg")
 * `use_sensor_data_qos`: The flag to use sensor data qos for camera topic(image, camera_info)
+* `recording_enabled`: Write the encoded stream to mp4 files through the pipeline's `splitmuxsink`
+  (e.g. `... ! tee name=t t. ! queue ! splitmuxsink max-size-time=60000000000 t. ! queue ! <decoder>`).
+  Can be switched at runtime; nothing is re-encoded, and each recording starts on the next keyframe.
+* `recording_path`: Folder for the mp4 files, named `<local time>_<stamp ns>_<recording_suffix>.mp4`
+  after the ROS time of their first frame. Can change at runtime while not recording; to record
+  into a new folder, set it together with `recording_enabled:=true` in one `set_parameters_atomically` call.
+* `recording_suffix`: Appended to the file names, e.g. `rgb`
 
 ## Examples
 

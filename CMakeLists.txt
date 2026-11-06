@@ -22,7 +22,7 @@ include_directories(
   ${GLIB_INCLUDE_DIRS}
   ${GST_APP_INCLUDE_DIRS})
 
-add_library(gscam SHARED src/gscam.cpp)
+add_library(gscam SHARED src/gscam.cpp src/splitmux_recorder.cpp)
 target_link_libraries(gscam
   ${ament_LIBRARIES}
   ${GSTREAMER_LIBRARIES}

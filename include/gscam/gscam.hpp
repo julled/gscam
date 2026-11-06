@@ -17,6 +17,7 @@
 
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 extern "C" {
 #include "gst/gst.h"
@@ -33,6 +34,8 @@ extern "C" {
 #include "sensor_msgs/msg/camera_info.hpp"
 #include "sensor_msgs/srv/set_camera_info.hpp"
 
+#include "gscam/splitmux_recorder.hpp"
+
 namespace gscam
 {
 
@@ -47,9 +50,9 @@ private:
   bool init_stream();
   void publish_stream();
   void cleanup_stream();
-  void setup_splitmux_recording();
-  void disable_splitmux_recording();
-  GstElement * find_splitmuxsink() const;
+  bool start_recording(const std::string & path);
+  rcl_interfaces::msg::SetParametersResult on_set_recording_parameters(
+    const std::vector<rclcpp::Parameter> & params);
 
   void run();
 
@@ -75,7 +78,13 @@ private:
   bool use_sensor_data_qos_;
   std::string recording_path_;
   std::string recording_suffix_;
-  bool recording_enabled;
+  bool recording_enabled_;
+
+  // Recording of the encoded stream, switchable at runtime (recording_enabled)
+  SplitmuxRecorder recorder_;
+  std::mutex recording_mutex_;  // recording params and recorder_ against the stream
+  bool is_stream_playing_ = false;
+  rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr recording_params_handle_;
 
   // ROS Inteface
   // Calibration between ros::Time and gst timestamps

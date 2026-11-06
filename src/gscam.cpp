@@ -18,11 +18,9 @@
 #include <sys/shm.h>
 #include <iostream>
 #include <string>
-#include <filesystem>
-#include <chrono>
-#include <ctime>
-#include <iomanip>
-#include <sstream>
+#include <mutex>
+#include <optional>
+#include <vector>
 
 extern "C" {
 #include "gst/gst.h"
@@ -38,74 +36,6 @@ extern "C" {
 #include "sensor_msgs/image_encodings.hpp"
 
 #include "gscam/gscam.hpp"
-
-namespace
-{
-
-struct SplitMuxContext
-{
-  GstClockTime base_time;
-  int64_t time_offset_ns;
-  std::string recording_path;
-  std::string recording_suffix;
-};
-
-std::string build_segment_path(const SplitMuxContext & ctx, GstBuffer * buffer)
-{
-  const int64_t absolute_ns =
-    static_cast<int64_t>(GST_BUFFER_PTS(buffer)) +
-    static_cast<int64_t>(ctx.base_time) +
-    ctx.time_offset_ns;
-
-  const auto time_point = std::chrono::system_clock::time_point(std::chrono::nanoseconds(
-      absolute_ns));
-  std::time_t seconds = std::chrono::system_clock::to_time_t(time_point);
-  std::tm tm_time;
-#if defined(_WIN32)
-  localtime_s(&tm_time, &seconds);
-#else
-  localtime_r(&seconds, &tm_time);
-#endif
-
-  std::ostringstream os;
-  os << ctx.recording_path;
-  if (!ctx.recording_path.empty() && ctx.recording_path.back() != '/') {
-    os << '/';
-  }
-  os << std::put_time(&tm_time, "%Y-%m-%d-%H-%M-%S") << '_' << absolute_ns;
-  if (!ctx.recording_suffix.empty()) {
-    os << '_' << ctx.recording_suffix;
-  }
-  os << ".mp4";
-  return os.str();
-}
-
-void format_location_full_cb(
-  GstElement * splitmux, guint, GstSample * first_sample, gpointer udata)
-{
-  if (first_sample == nullptr) {
-    g_printerr("splitmuxsink format-location-full: no first sample provided\n");
-    return;
-  }
-
-  auto * ctx = static_cast<SplitMuxContext *>(udata);
-  GstBuffer * buffer = gst_sample_get_buffer(first_sample);
-
-  if (buffer == nullptr || !GST_BUFFER_PTS_IS_VALID(buffer)) {
-    g_printerr("splitmuxsink format-location-full: invalid buffer timestamp\n");
-    return;
-  }
-
-  // Read base_time here, not at setup time: the pipeline sets base_time only
-  // when transitioning to PLAYING, so any value captured before that is 0.
-  ctx->base_time = gst_element_get_base_time(splitmux);
-
-  const auto location = build_segment_path(*ctx, buffer);
-  g_object_set(G_OBJECT(splitmux), "location", location.c_str(), NULL);
-  g_print("splitmuxsink: writing segment to %s\n", location.c_str());
-}
-
-}  // namespace
 
 namespace gscam
 {
@@ -179,7 +109,7 @@ bool GSCam::configure()
   camera_name_ = declare_parameter("camera_name", "");
   recording_path_ = declare_parameter("recording_path", "");
   recording_suffix_ = declare_parameter("recording_suffix", "");
-  recording_enabled = declare_parameter("recording_enabled", false);
+  recording_enabled_ = declare_parameter("recording_enabled", false);
 
   // Get the image encoding
   image_encoding_ =
@@ -212,6 +142,12 @@ bool GSCam::configure()
   }
 
   use_sensor_data_qos_ = declare_parameter("use_sensor_data_qos", false);
+
+  // Registered last: the callback also runs for every parameter declared after it.
+  recording_params_handle_ = add_on_set_parameters_callback(
+    [this](const std::vector<rclcpp::Parameter> & params) {
+      return on_set_recording_parameters(params);
+    });
 
   return true;
 }
@@ -323,6 +259,11 @@ bool GSCam::init_stream()
     static_cast<int64_t>(now().nanoseconds()) - static_cast<int64_t>(GST_TIME_AS_NSECONDS(ct));
   RCLCPP_INFO(get_logger(), "Time offset: %.6f", static_cast<double>(time_offset_) / 1e9);
 
+  // Before PAUSED: from here on the pipeline's state changes leave the recorder alone.
+  if (!recorder_.attach(pipeline_, time_offset_, recording_suffix_)) {
+    RCLCPP_INFO(get_logger(), "No splitmuxsink in the pipeline, recording unavailable.");
+  }
+
   gst_element_set_state(pipeline_, GST_STATE_PAUSED);
 
   if (gst_element_get_state(pipeline_, NULL, NULL, -1) == GST_STATE_CHANGE_FAILURE) {
@@ -373,18 +314,6 @@ void GSCam::publish_stream()
     } else {
       RCLCPP_INFO(get_logger(), "Stream is PAUSED in preroll.");
     }
-  }
-
-  if (recording_enabled) {
-    if (!recording_path_.empty()) {
-      setup_splitmux_recording();
-    } else {
-      RCLCPP_WARN(
-        get_logger(),
-        "record_to_file is true but no recording_path specified; recording disabled.");
-    }
-  } else {
-    disable_splitmux_recording();
   }
 
   if (gst_element_set_state(pipeline_, GST_STATE_PLAYING) == GST_STATE_CHANGE_FAILURE) {
@@ -440,6 +369,13 @@ void GSCam::publish_stream()
       gst_structure_get_int(structure, "height", &height_);
       gst_caps_unref(frame_caps);
       gst_object_unref(pad);
+
+      // The pipeline runs now, and with it the clock the recording is stamped with.
+      std::lock_guard<std::mutex> lock(recording_mutex_);
+      is_stream_playing_ = true;
+      if (recording_enabled_) {
+        start_recording(recording_path_);
+      }
     }
 
     // Update header information
@@ -510,210 +446,79 @@ void GSCam::publish_stream()
   }
 }
 
-GstElement * GSCam::find_splitmuxsink() const
-{
-  if (!GST_IS_BIN(pipeline_)) {
-    return nullptr;
-  }
-
-  const char * candidate_names[] = {"splitmuxsink0", "splitmuxsink"};
-  for (const auto * name : candidate_names) {
-    GstElement * element = gst_bin_get_by_name(GST_BIN(pipeline_), name);
-    if (element != nullptr) {
-      return element;
-    }
-  }
-
-  GstIterator * iterator = gst_bin_iterate_elements(GST_BIN(pipeline_));
-  GValue item = G_VALUE_INIT;
-  GstElement * found = nullptr;
-
-  while (gst_iterator_next(iterator, &item) == GST_ITERATOR_OK) {
-    GstElement * element = GST_ELEMENT(g_value_get_object(&item));
-    GstElementFactory * factory = gst_element_get_factory(element);
-    if (factory != nullptr) {
-      const gchar * factory_name = gst_plugin_feature_get_name(GST_PLUGIN_FEATURE(factory));
-      if (factory_name != nullptr && std::string(factory_name) == "splitmuxsink") {
-        found = GST_ELEMENT(gst_object_ref(element));
-        g_value_unset(&item);
-        break;
-      }
-    }
-    g_value_unset(&item);
-  }
-  gst_iterator_free(iterator);
-  return found;
-}
-
-void GSCam::setup_splitmux_recording()
-{
-  namespace fs = std::filesystem;
-
-  const fs::path target_dir(recording_path_);
-  std::error_code ec;
-  if (!fs::exists(target_dir)) {
-    if (!fs::create_directories(target_dir, ec)) {
-      RCLCPP_FATAL(
-        get_logger(),
-        "Unable to create recording directory '%s': %s",
-        recording_path_.c_str(), ec.message().c_str());
-      stop_signal_ = true;
-      rclcpp::shutdown();
-      return;
-    }
-  } else if (!fs::is_directory(target_dir, ec)) {
-    RCLCPP_FATAL(
-      get_logger(),
-      "recording_path '%s' exists but is not a directory",
-      recording_path_.c_str());
-    stop_signal_ = true;
-    rclcpp::shutdown();
-    return;
-  }
-
-  GstElement * splitmuxsink = find_splitmuxsink();
-  if (splitmuxsink == nullptr) {
-    RCLCPP_WARN(
-      get_logger(),
-      "recording_path provided but no splitmuxsink was found in the configured pipeline.");
-    return;
-  }
-
-  auto * ctx = new SplitMuxContext{0, time_offset_, recording_path_,
-    recording_suffix_};
-
-  g_signal_connect_data(
-    splitmuxsink,
-    "format-location-full",
-    G_CALLBACK(format_location_full_cb),
-    ctx,
-    [](gpointer data, GClosure *) {
-      delete static_cast<SplitMuxContext *>(data);
-    },
-    static_cast<GConnectFlags>(0));
-
-  gst_object_unref(splitmuxsink);
-
-  RCLCPP_INFO(
-    get_logger(),
-    "Recording enabled: splitmuxsink segments will be written to '%s'",
-    recording_path_.c_str());
-}
-
-void GSCam::disable_splitmux_recording()
-{
-  GstElement * splitmuxsink = find_splitmuxsink();
-  if (splitmuxsink == nullptr) {
-    RCLCPP_DEBUG(
-      get_logger(),
-      "record_to_file disabled but no splitmuxsink present in the pipeline.");
-    return;
-  }
-
-  GstPad * sink_pad = nullptr;
-  GstIterator * sink_iter = gst_element_iterate_sink_pads(splitmuxsink);
-  if (sink_iter != nullptr) {
-    GValue item = G_VALUE_INIT;
-    if (gst_iterator_next(sink_iter, &item) == GST_ITERATOR_OK) {
-      sink_pad = GST_PAD(g_value_get_object(&item));
-      gst_object_ref(sink_pad);
-      g_value_unset(&item);
-    }
-    gst_iterator_free(sink_iter);
-  }
-
-  if (sink_pad == nullptr) {
-    RCLCPP_WARN(
-      get_logger(),
-      "record_to_file disabled but splitmuxsink exposes no sink pads.");
-    gst_object_unref(splitmuxsink);
-    return;
-  }
-
-  GstPad * peer_pad = gst_pad_get_peer(sink_pad);
-  if (peer_pad == nullptr) {
-    RCLCPP_WARN(
-      get_logger(),
-      "record_to_file disabled but splitmuxsink had no upstream peer pad.");
-    gst_object_unref(sink_pad);
-    gst_object_unref(splitmuxsink);
-    return;
-  }
-
-  GstElement * fakesink = gst_element_factory_make("fakesink", "gscam_splitmux_disabled");
-  if (fakesink == nullptr) {
-    RCLCPP_ERROR(get_logger(), "Failed to create fakesink to replace splitmuxsink.");
-    gst_object_unref(peer_pad);
-    gst_object_unref(sink_pad);
-    gst_object_unref(splitmuxsink);
-    return;
-  }
-  g_object_set(G_OBJECT(fakesink), "sync", FALSE, NULL);
-
-  if (!gst_bin_add(GST_BIN(pipeline_), fakesink)) {
-    RCLCPP_ERROR(get_logger(), "Failed to add fakesink to pipeline; recording cannot be disabled.");
-    gst_object_unref(fakesink);
-    gst_object_unref(peer_pad);
-    gst_object_unref(sink_pad);
-    gst_object_unref(splitmuxsink);
-    return;
-  }
-
-  GstPad * fake_sink_pad = gst_element_get_static_pad(fakesink, "sink");
-  if (fake_sink_pad == nullptr) {
-    RCLCPP_ERROR(get_logger(), "Failed to access fakesink sink pad; recording cannot be disabled.");
-    gst_bin_remove(GST_BIN(pipeline_), fakesink);
-    gst_object_unref(fakesink);
-    gst_object_unref(peer_pad);
-    gst_object_unref(sink_pad);
-    gst_object_unref(splitmuxsink);
-    return;
-  }
-
-  if (!gst_pad_unlink(peer_pad, sink_pad)) {
-    RCLCPP_WARN(get_logger(), "Unable to unlink splitmuxsink from pipeline; recording remains enabled.");
-    gst_object_unref(fake_sink_pad);
-    gst_bin_remove(GST_BIN(pipeline_), fakesink);
-    gst_object_unref(fakesink);
-    gst_object_unref(peer_pad);
-    gst_object_unref(sink_pad);
-    gst_object_unref(splitmuxsink);
-    return;
-  }
-
-  if (gst_pad_link(peer_pad, fake_sink_pad) != GST_PAD_LINK_OK) {
-    RCLCPP_ERROR(get_logger(), "Failed to link fakesink; restoring original splitmuxsink connection.");
-    gst_pad_link(peer_pad, sink_pad);
-    gst_object_unref(fake_sink_pad);
-    gst_bin_remove(GST_BIN(pipeline_), fakesink);
-    gst_object_unref(fakesink);
-    gst_object_unref(peer_pad);
-    gst_object_unref(sink_pad);
-    gst_object_unref(splitmuxsink);
-    return;
-  }
-
-  gst_element_release_request_pad(splitmuxsink, sink_pad);
-  gst_object_unref(fake_sink_pad);
-  gst_object_unref(peer_pad);
-  gst_object_unref(sink_pad);
-
-  gst_element_set_state(splitmuxsink, GST_STATE_NULL);
-  gst_bin_remove(GST_BIN(pipeline_), splitmuxsink);
-  gst_object_unref(splitmuxsink);
-
-  RCLCPP_INFO(get_logger(), "record_to_file is false: splitmuxsink replaced with fakesink.");
-}
-
 void GSCam::cleanup_stream()
 {
   // Clean up
   RCLCPP_INFO(get_logger(), "Stopping gstreamer pipeline...");
+  {
+    std::lock_guard<std::mutex> lock(recording_mutex_);
+    is_stream_playing_ = false;
+    recorder_.detach();
+  }
   if (pipeline_) {
     gst_element_set_state(pipeline_, GST_STATE_NULL);
     gst_object_unref(pipeline_);
     pipeline_ = NULL;
   }
+}
+
+bool GSCam::start_recording(const std::string & path)
+{
+  std::string error;
+  if (!recorder_.start(path, error)) {
+    RCLCPP_ERROR(get_logger(), "Cannot start recording to '%s': %s", path.c_str(), error.c_str());
+    return false;
+  }
+  RCLCPP_INFO(get_logger(), "Recording to '%s'", path.c_str());
+  return true;
+}
+
+// recording_enabled and recording_path can change at runtime. Set both in one call to
+// record into a new folder; the path cannot change while a recording runs.
+rcl_interfaces::msg::SetParametersResult GSCam::on_set_recording_parameters(
+  const std::vector<rclcpp::Parameter> & params)
+{
+  rcl_interfaces::msg::SetParametersResult result;
+  result.successful = true;
+  std::optional<bool> enabled;
+  std::optional<std::string> path;
+  for (const auto & param : params) {
+    if (param.get_name() == "recording_enabled") {
+      enabled = param.as_bool();
+    } else if (param.get_name() == "recording_path") {
+      path = param.as_string();
+    }
+  }
+  if (!enabled && !path) {
+    return result;
+  }
+
+  std::lock_guard<std::mutex> lock(recording_mutex_);
+  const bool will_record = enabled.value_or(recording_enabled_);
+  const std::string new_path = path.value_or(recording_path_);
+  if (recorder_.is_recording() && will_record && new_path != recording_path_) {
+    result.successful = false;
+    result.reason = "recording_path cannot change while recording";
+    return result;
+  }
+  if (will_record && new_path.empty()) {
+    result.successful = false;
+    result.reason = "recording_path is empty";
+    return result;
+  }
+  if (is_stream_playing_ && will_record != recorder_.is_recording()) {
+    if (!will_record) {
+      recorder_.stop();
+      RCLCPP_INFO(get_logger(), "Recording stopped.");
+    } else if (!start_recording(new_path)) {
+      result.successful = false;
+      result.reason = "cannot start recording, see the node log";
+      return result;
+    }
+  }
+  recording_enabled_ = will_record;
+  recording_path_ = new_path;
+  return result;
 }
 
 void GSCam::run()
