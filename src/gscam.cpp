@@ -389,6 +389,15 @@ void GSCam::publish_stream()
     }
     // RCLCPP_INFO(get_logger(), "Image time stamp: %.3f",cinfo->header.stamp.toSec());
     cinfo->header.frame_id = frame_id_;
+    // A failed publish must not end the node: on ctrl-c the RMW session closes while a frame goes out, and the
+    // uncaught exception left the recording without its index, unreadable.
+    auto try_publish = [this](auto publish) {
+        try {
+          publish();
+        } catch (const rclcpp::exceptions::RCLError & error) {
+          RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000, "Not published: %s", error.what());
+        }
+      };
     if (image_encoding_ == "jpeg") {
       sensor_msgs::msg::CompressedImage::SharedPtr img(new sensor_msgs::msg::CompressedImage());
       img->header = cinfo->header;
@@ -397,8 +406,7 @@ void GSCam::publish_stream()
       std::copy(
         buf_data, (buf_data) + (buf_size),
         img->data.begin());
-      jpeg_pub_->publish(*img);
-      cinfo_pub_->publish(*cinfo);
+      try_publish([&] {jpeg_pub_->publish(*img); cinfo_pub_->publish(*cinfo);});
     } else {
       // Complain if the returned buffer is smaller than we expect
       const unsigned int expected_frame_size =
@@ -434,7 +442,7 @@ void GSCam::publish_stream()
         img->data.begin());
 
       // Publish the image/info
-      camera_pub_.publish(img, cinfo);
+      try_publish([&] {camera_pub_.publish(img, cinfo);});
     }
 
     // Release the buffer
