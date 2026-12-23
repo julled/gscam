@@ -26,15 +26,14 @@ add_library(gscam SHARED src/gscam.cpp src/splitmux_recorder.cpp)
 target_link_libraries(gscam
   ${ament_LIBRARIES}
   ${GSTREAMER_LIBRARIES}
-  ${GST_APP_LIBRARIES})
-ament_target_dependencies(gscam
-  "class_loader"
-  "image_transport"
-  "rclcpp"
-  "rclcpp_components"
-  "sensor_msgs"
-  "camera_calibration_parsers"
-  "camera_info_manager")
+  ${GST_APP_LIBRARIES}
+  camera_calibration_parsers::camera_calibration_parsers
+  camera_info_manager::camera_info_manager
+  class_loader::class_loader
+  image_transport::image_transport
+  rclcpp::rclcpp
+  rclcpp_components::component
+  ${sensor_msgs_TARGETS})
 
 rclcpp_components_register_node(gscam
   PLUGIN "gscam::GSCam"
