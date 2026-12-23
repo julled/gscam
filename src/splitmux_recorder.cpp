@@ -58,23 +58,23 @@ std::string build_segment_path(
 }
 
 // Names each file after the ROS time of its first frame, which is what the replay
-// matches the videos to the bag clock by.
-void format_location_full_cb(
+// matches the videos to the bag clock by. splitmuxsink frees the returned name.
+gchar * format_location_full_cb(
   GstElement * splitmux, guint, GstSample * first_sample, gpointer udata)
 {
   if (first_sample == nullptr) {
     g_printerr("splitmuxsink format-location-full: no first sample provided\n");
-    return;
+    return nullptr;
   }
   GstBuffer * buffer = gst_sample_get_buffer(first_sample);
   if (buffer == nullptr || !GST_BUFFER_PTS_IS_VALID(buffer)) {
     g_printerr("splitmuxsink format-location-full: invalid buffer timestamp\n");
-    return;
+    return nullptr;
   }
   const auto * ctx = static_cast<gscam::SplitmuxRecorder::NamingContext *>(udata);
   const auto location = build_segment_path(*ctx, gst_element_get_base_time(splitmux), buffer);
-  g_object_set(G_OBJECT(splitmux), "location", location.c_str(), NULL);
   g_print("splitmuxsink: writing segment to %s\n", location.c_str());
+  return g_strdup(location.c_str());
 }
 
 GstElement * find_splitmuxsink(GstElement * pipeline)
