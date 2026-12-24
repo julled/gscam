@@ -73,7 +73,6 @@ gchar * format_location_full_cb(
   }
   const auto * ctx = static_cast<gscam::SplitmuxRecorder::NamingContext *>(udata);
   const auto location = build_segment_path(*ctx, gst_element_get_base_time(splitmux), buffer);
-  g_print("splitmuxsink: writing segment to %s\n", location.c_str());
   return g_strdup(location.c_str());
 }
 
