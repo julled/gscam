@@ -55,6 +55,12 @@ if(BUILD_TESTING)
   if(TARGET smoke_test)
     target_link_libraries(smoke_test gscam)
   endif()
+
+  # Needs the encoder and mp4 plugins (gst-libav, gst-plugins-good); skipped without them
+  ament_add_gtest(splitmux_recorder_test test/splitmux_recorder_test.cpp)
+  if(TARGET splitmux_recorder_test)
+    target_link_libraries(splitmux_recorder_test gscam)
+  endif()
 endif()
 
 ament_export_dependencies(class_loader)

@@ -74,6 +74,7 @@ private:
   GstPadProbeReturn handle_buffer(GstPad * pad, GstBuffer * buffer);
   void forward_sticky_events(GstPad * src_pad);
   void stop_locked();
+  void renew_sink_pad();
 
   GstElement * pipeline_ = nullptr;
   GstElement * splitmux_ = nullptr;

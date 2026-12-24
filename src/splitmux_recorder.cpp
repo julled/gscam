@@ -209,11 +209,10 @@ void SplitmuxRecorder::detach()
 
   gst_element_set_state(splitmux_, GST_STATE_NULL);
   gst_object_unref(src_pad_);
-  gst_object_unref(sink_pad_);
+  gst_clear_object(&sink_pad_);
   gst_object_unref(splitmux_);
   pipeline_ = nullptr;
   splitmux_ = nullptr;
-  sink_pad_ = nullptr;
   src_pad_ = nullptr;
   naming_ = nullptr;  // freed with the signal closure, when the pipeline goes
   probe_id_ = 0;
@@ -228,6 +227,10 @@ bool SplitmuxRecorder::start(const std::string & path, std::string & error)
   }
   if (state_ != State::kIdle) {
     error = "already recording";
+    return false;
+  }
+  if (sink_pad_ == nullptr || !gst_pad_is_linked(sink_pad_)) {
+    error = "splitmuxsink is not linked";
     return false;
   }
   std::error_code ec;
@@ -296,7 +299,23 @@ void SplitmuxRecorder::stop_locked()
   lock.unlock();
   gst_element_set_state(splitmux_, GST_STATE_NULL);
   forget_last_location(splitmux_);
+  renew_sink_pad();
   state_ = State::kIdle;
+}
+
+// splitmuxsink never forgets that a pad had an EOS: it would write the next recording as
+// one last fragment that is not split any more. A new pad starts clean.
+void SplitmuxRecorder::renew_sink_pad()
+{
+  GstPadTemplate * pad_template = gst_pad_get_pad_template(sink_pad_);
+  gst_pad_unlink(src_pad_, sink_pad_);  // the probe drops what comes meanwhile
+  gst_element_release_request_pad(splitmux_, sink_pad_);
+  gst_object_unref(sink_pad_);
+  sink_pad_ = gst_element_request_pad(splitmux_, pad_template, nullptr, nullptr);
+  gst_object_unref(pad_template);
+  if (sink_pad_ == nullptr || gst_pad_link(src_pad_, sink_pad_) != GST_PAD_LINK_OK) {
+    g_printerr("gscam: splitmuxsink could not be linked again, no further recording\n");
+  }
 }
 
 GstPadProbeReturn SplitmuxRecorder::on_data_probe(
